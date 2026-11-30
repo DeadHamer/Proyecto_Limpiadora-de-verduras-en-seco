@@ -1,0 +1,176 @@
+
+
+#include "main.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* Private variables ---------------------------------------------------------*/
+extern ADC_HandleTypeDef hadc1;
+extern UART_HandleTypeDef huart2;
+
+/* USER CODE BEGIN PV */
+#define ADC_MAX_COUNTS       4095.0f
+#define VREF_MCU             3.30f
+#define DIVIDER_RATIO        1.50f     /* Ajustar según divisor resistivo: (R1 + R2) / R2 */
+#define V_ZERO_SENSOR        2.50f     /* 2.50 V para ACS758 bidireccional (-B) a 5V */
+#define SENSITIVITY_V_PER_A  0.020f    /* Ejemplo: 0.020 V/A para ACS758-100B */
+#define NUM_SAMPLES          64
+#define STREAM_PERIOD_MS     500
+
+static char rx_char;
+static char rx_line[128];
+static uint16_t rx_idx = 0;
+static volatile uint8_t cmd_ready = 0;
+static uint8_t stream_enabled = 1;
+static uint32_t last_stream_tick = 0;
+/* USER CODE END PV */
+
+/* Private function prototypes -----------------------------------------------*/
+static void UART_SendString(const char *str);
+static uint16_t ACS758_ReadRawAverage(uint16_t samples);
+static float ACS758_ReadCurrentAmps(void);
+static void Process_Command(char *cmd);
+/* USER CODE BEGIN PFP */
+void ACS758_Bridge_Init(void);
+void ACS758_Bridge_Task(void);
+/* USER CODE END PFP */
+
+/* USER CODE BEGIN 0 */
+static void UART_SendString(const char *str)
+{
+    HAL_UART_Transmit(&huart2, (uint8_t *)str, (uint16_t)strlen(str), 100);
+}
+
+static uint16_t ACS758_ReadRawAverage(uint16_t samples)
+{
+    uint32_t acc = 0;
+    for (uint16_t i = 0; i < samples; i++)
+    {
+        if (HAL_ADC_Start(&hadc1) != HAL_OK)
+        {
+            continue;
+        }
+        if (HAL_ADC_PollForConversion(&hadc1, 10) == HAL_OK)
+        {
+            acc += HAL_ADC_GetValue(&hadc1);
+        }
+        HAL_ADC_Stop(&hadc1);
+    }
+    return (uint16_t)(acc / (samples > 0 ? samples : 1));
+}
+
+static float ACS758_ReadCurrentAmps(void)
+{
+    uint16_t raw = ACS758_ReadRawAverage(NUM_SAMPLES);
+    float v_adc = ((float)raw / ADC_MAX_COUNTS) * VREF_MCU;
+    float v_sensor = v_adc * DIVIDER_RATIO;
+    return (v_sensor - V_ZERO_SENSOR) / SENSITIVITY_V_PER_A;
+}
+
+static void Process_Command(char *cmd)
+{
+    char tx_buf[160];
+
+    /* Eliminar espacios o saltos de línea finales */
+    size_t len = strlen(cmd);
+    while (len > 0 && (cmd[len - 1] == '\r' || cmd[len - 1] == '\n' || cmd[len - 1] == ' '))
+    {
+        cmd[--len] = '\0';
+    }
+
+    if (strcmp(cmd, "PING") == 0)
+    {
+        UART_SendString("PONG\r\n");
+    }
+    else if (strcmp(cmd, "CURRENT?") == 0)
+    {
+        float current_a = ACS758_ReadCurrentAmps();
+        snprintf(tx_buf, sizeof(tx_buf), "CURRENT: %.3f A\r\n", current_a);
+        UART_SendString(tx_buf);
+    }
+    else if (strcmp(cmd, "RAW?") == 0)
+    {
+        uint16_t raw = ACS758_ReadRawAverage(NUM_SAMPLES);
+        float v_adc = ((float)raw / ADC_MAX_COUNTS) * VREF_MCU;
+        float v_sensor = v_adc * DIVIDER_RATIO;
+        snprintf(tx_buf, sizeof(tx_buf), "RAW: %u | V_ADC: %.3f V | V_SENS: %.3f V\r\n",
+                 raw, v_adc, v_sensor);
+        UART_SendString(tx_buf);
+    }
+    else if (strcmp(cmd, "STREAM ON") == 0)
+    {
+        stream_enabled = 1;
+        UART_SendString("OK STREAM ON\r\n");
+    }
+    else if (strcmp(cmd, "STREAM OFF") == 0)
+    {
+        stream_enabled = 0;
+        UART_SendString("OK STREAM OFF\r\n");
+    }
+    else
+    {
+        snprintf(tx_buf, sizeof(tx_buf), "ERR UNKNOWN CMD: %s\r\n", cmd);
+        UART_SendString(tx_buf);
+    }
+}
+
+void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
+{
+    if (huart->Instance == huart2.Instance)
+    {
+        if (!cmd_ready)
+        {
+            if (rx_char == '\n' || rx_char == '\r')
+            {
+                if (rx_idx > 0)
+                {
+                    rx_line[rx_idx] = '\0';
+                    rx_idx = 0;
+                    cmd_ready = 1;
+                }
+            }
+            else if (rx_idx < (sizeof(rx_line) - 1))
+            {
+                rx_line[rx_idx++] = rx_char;
+            }
+            else
+            {
+                /* Desborde: reinicia buffer para evitar corrupción */
+                rx_idx = 0;
+            }
+        }
+        HAL_UART_Receive_IT(&huart2, (uint8_t *)&rx_char, 1);
+    }
+}
+
+void ACS758_Bridge_Init(void)
+{
+    last_stream_tick = HAL_GetTick();
+    HAL_UART_Receive_IT(&huart2, (uint8_t *)&rx_char, 1);
+    UART_SendString("STM32 ACS758 BRIDGE READY\r\n");
+}
+
+void ACS758_Bridge_Task(void)
+{
+    if (cmd_ready)
+    {
+        char local_cmd[128];
+        __disable_irq();
+        strncpy(local_cmd, rx_line, sizeof(local_cmd));
+        local_cmd[sizeof(local_cmd) - 1] = '\0';
+        cmd_ready = 0;
+        __enable_irq();
+
+        Process_Command(local_cmd);
+    }
+
+    if (stream_enabled && ((HAL_GetTick() - last_stream_tick) >= STREAM_PERIOD_MS))
+    {
+        last_stream_tick = HAL_GetTick();
+        float current_a = ACS758_ReadCurrentAmps();
+        char tx_buf[96];
+        snprintf(tx_buf, sizeof(tx_buf), "ACS758 I=%.3f A\r\n", current_a);
+        UART_SendString(tx_buf);
+    }
+}
